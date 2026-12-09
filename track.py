@@ -1,23 +1,20 @@
 """
-Football tracker PRO v2
-  * Football-trained YOLO: player / goalkeeper / referee / ball
-  * Jersey SEGMENTATION: a person-segmentation model cuts out each player's
-    silhouette; grass, skin and background are removed, so only the shirt
-    pixels are used.
-  * Team model: SigLIP embedding of the segmented shirt + shirt colour (Lab)
-    -> PCA -> KMeans(2). Decided per ReID track by majority vote.
-  * Exactly ONE referee on the pitch (sticky, doesn't swap).
-  * Goalkeepers: detected by class OR by an odd kit colour; they are given to
-    the team defending that goal (the team whose players are nearest), so
-    every keeper is marked with a team.
-  * BoxMOT ReID tracker for stable IDs. Gallery people are filtered out.
-  * Ball: simple marker only (no trajectory). Use --no-ball to skip it.
+Football tracker PRO v3 (Single Annotated Video + Two-Stage Segmentation + Team Graphs)
+- Two-stage Jersey Segmentation:
+    1) YOLO-seg isolates the primary player's silhouette (removes overlapping players).
+    2) SegFormer-B2 parses exact upper-clothes pixels inside that silhouette.
+- Team Classification: SigLIP embedding of tightly cropped shirt + Lab colour -> PCA -> KMeans(2),
+    decided per ReID track via margin-weighted voting.
+- Referees: 1 sticky main referee on the pitch (REF) + assistant referees outside (AR).
+- Goalkeepers: detected by class OR odd kit colour, assigned to the team defending that goal.
+- Team Graph: each team's players form a graph (nodes = players, edges = neighbor gaps,
+    edge weights = approximate distance in meters).
+- Ground border is used internally for filtering only (never drawn on video).
 
-Setup:  pip install transformers huggingface_hub
-Run:    python track_pro.py --video "sample.mp4" --show
+Setup:  pip install transformers huggingface_hub ultralytics boxmot scikit-learn opencv-python torch
+Run:    python track_pro.py --video "sample.mp4" --out "output_annotated.mp4" --show
 """
 import argparse
-import csv
 import sys
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -33,17 +30,23 @@ CODE = {"player": 0, "goalkeeper": 1, "referee": 2}
 KIND = {v: k for k, v in CODE.items()}
 
 COL = {
-    1: (255, 120, 0),      # team 1 - blue-ish
-    2: (0, 0, 255),        # team 2 - red
-    "referee": (0, 255, 255),
-    "unknown": (160, 160, 160),
-    "ball": (255, 0, 255),
-    "field": (255, 255, 255),
+    1: (255, 120, 0),            # Team 1 - blue-ish
+    2: (0, 0, 255),              # Team 2 - red
+    "referee": (0, 255, 255),    # Main referee - yellow
+    "assistant": (0, 165, 255),  # Assistant referees - orange
+    "unknown": (160, 160, 160),  # Unassigned player - grey
+    "ball": (255, 0, 255),       # Ball - magenta
 }
+EDGE_COL = {
+    1: (255, 190, 90),           # Team 1 graph edge - light blue
+    2: (110, 110, 255),          # Team 2 graph edge - light red
+}
+FONT = cv2.FONT_HERSHEY_SIMPLEX
 MIN_GREEN = 0.25
+PARSER = None
 
 
-# ----------------------------------------------------------------- field
+# ----------------------------------------------------------------- field (internal only)
 def find_green_hue(frame):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     m = (hsv[..., 1] > 50) & (hsv[..., 2] > 40)
@@ -86,7 +89,7 @@ def point_in_field(poly, x, y, margin=0):
 
 
 def on_pitch(frame, poly, box, h0, tol, margin=0):
-    """Feet inside the field area AND grass around the feet (no gallery people)."""
+    """Feet inside the field area AND grass around the feet (filters crowd/gallery)."""
     if not point_in_field(poly, (box[0] + box[2]) / 2, box[3], margin):
         return False
     H, W = frame.shape[:2]
@@ -109,17 +112,13 @@ def load_football_model(spec):
                      key=lambda p: (p.name != "best.pt", len(str(p))))
         if not pts:
             sys.exit(f"No .pt weights found in {spec}. Download a .pt manually "
-                     f"and pass --football-model path\\to\\file.pt")
-        print("Weight files found:")
-        for p in pts:
-            print("  ", p)
-        print("Using:", pts[0], "(pass --football-model <path> to pick another)")
+                     f"and pass --football-model path/to/file.pt")
+        print("Using weights:", pts[0])
         spec = str(pts[0])
     return YOLO(spec)
 
 
 def resolve_classes(model):
-    """Map class NAMES (not fixed ids) -> our kinds."""
     ids = {}
     for i, n in model.names.items():
         k = str(n).lower()
@@ -135,13 +134,12 @@ def resolve_classes(model):
 
 
 class SigLIP:
-    def __init__(self):
+    def __init__(self, model_name="google/siglip-base-patch16-224"):
         from transformers import AutoImageProcessor, SiglipVisionModel
-        name = "google/siglip-base-patch16-224"
         self.dev = "cuda" if torch.cuda.is_available() else "cpu"
-        print(f"Loading SigLIP ({name}) on {self.dev} - first run downloads ~400 MB")
-        self.proc = AutoImageProcessor.from_pretrained(name)
-        self.model = SiglipVisionModel.from_pretrained(name).to(self.dev).eval()
+        print(f"Loading SigLIP ({model_name}) on {self.dev}")
+        self.proc = AutoImageProcessor.from_pretrained(model_name)
+        self.model = SiglipVisionModel.from_pretrained(model_name).to(self.dev).eval()
 
     @torch.no_grad()
     def embed(self, imgs_bgr, bs=32):
@@ -149,13 +147,14 @@ class SigLIP:
         for i in range(0, len(imgs_bgr), bs):
             rgb = [cv2.cvtColor(c, cv2.COLOR_BGR2RGB) for c in imgs_bgr[i:i + bs]]
             inp = self.proc(images=rgb, return_tensors="pt").to(self.dev)
-            hs = self.model(**inp).last_hidden_state.mean(dim=1)
-            out.append(hs.cpu().numpy())
+            res = self.model(**inp)
+            emb = res.pooler_output if getattr(res, "pooler_output", None) is not None else res.last_hidden_state.mean(dim=1)
+            emb = torch.nn.functional.normalize(emb, dim=-1)
+            out.append(emb.cpu().numpy())
         return np.concatenate(out) if out else np.empty((0, 768))
 
 
 def detect_all(model, ids, frame, conf, imgsz):
-    """people [(box, conf, kind)] and ball boxes [(cx, cy, conf, w, h)]."""
     r = model.predict(frame, conf=conf, imgsz=imgsz, verbose=False)[0]
     kind_of = {v: k for k, v in ids.items()}
     people, balls = [], []
@@ -173,8 +172,38 @@ def detect_all(model, ids, frame, conf, imgsz):
     return people, balls
 
 
-# ----------------------------------------------------------------- jersey segmentation
-def player_crop(frame, box, pad=0.05):
+# ----------------------------------------------------------------- 2-stage jersey segmentation
+class HumanParser:
+    """SegFormer-B2 clothes segmentation: extracts exact shirt pixels (label 4 / 7)."""
+
+    def __init__(self, size_h=384):
+        from transformers import AutoModelForSemanticSegmentation, SegformerImageProcessor
+        name = "mattmdjaga/segformer_b2_clothes"
+        self.dev = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"Loading human-parsing model ({name}) on {self.dev}")
+        self.proc = SegformerImageProcessor.from_pretrained(name)
+        self.model = AutoModelForSemanticSegmentation.from_pretrained(name).to(self.dev).eval()
+        self.h = size_h
+
+    @torch.no_grad()
+    def shirt_masks(self, crops, bs=16):
+        out = []
+        for i in range(0, len(crops), bs):
+            batch = crops[i:i + bs]
+            rgb = [cv2.cvtColor(c, cv2.COLOR_BGR2RGB) for c in batch]
+            inp = self.proc(images=rgb, size={"height": self.h, "width": self.h // 2},
+                            return_tensors="pt").to(self.dev)
+            logits = self.model(**inp).logits
+            for c, lg in zip(batch, logits):
+                up = torch.nn.functional.interpolate(
+                    lg[None], size=c.shape[:2], mode="bilinear", align_corners=False)
+                pred = up.argmax(dim=1)[0].cpu().numpy()
+                m = ((pred == 4) | (pred == 7)).astype(np.uint8) * 255
+                out.append(cv2.erode(m, np.ones((3, 3), np.uint8)))
+        return out
+
+
+def player_crop(frame, box, pad=0.04):
     H, W = frame.shape[:2]
     x1, y1, x2, y2 = [float(v) for v in box]
     w = x2 - x1
@@ -185,50 +214,81 @@ def player_crop(frame, box, pad=0.05):
 
 
 def person_masks(seg_model, crops, imgsz):
-    """Silhouette of the main person in each crop (None if no seg model)."""
+    """Isolate the primary person silhouette in each crop (filters neighboring players)."""
     if seg_model is None or not crops:
         return [None] * len(crops)
-    res = seg_model.predict(crops, classes=[0], imgsz=imgsz, conf=0.25,
-                            verbose=False)
+    res = seg_model.predict(crops, classes=[0], imgsz=imgsz, conf=0.25, verbose=False)
     out = []
     for c, r in zip(crops, res):
         h, w = c.shape[:2]
-        best, best_ov = None, 0.3
+        best, best_score = None, 0.25
         if r.masks is not None:
             for poly in r.masks.xy:
                 if len(poly) < 3:
                     continue
                 M = np.zeros((h, w), np.uint8)
                 cv2.fillPoly(M, [poly.astype(np.int32)], 255)
-                ov = float((M[int(.2 * h):int(.5 * h),
-                              int(.3 * w):int(.7 * w)] > 0).mean())
-                if ov > best_ov:
-                    best, best_ov = M, ov
+                # Score by torso-center coverage minus border bleed from adjacent players
+                center_ov = float((M[int(.15 * h):int(.65 * h),
+                                     int(.25 * w):int(.75 * w)] > 0).mean())
+                edge_bleed = float((M[:, :max(1, int(.08 * w))] > 0).mean() +
+                                   (M[:, min(w - 1, int(.92 * w)):] > 0).mean()) * 0.25
+                score = center_ov - edge_bleed
+                if score > best_score:
+                    best, best_score = M, score
         out.append(best)
     return out
 
 
-def jersey_from_crop(c, person_mask, h0, tol):
-    """Keep ONLY shirt pixels: torso region ∩ person silhouette, minus grass/skin."""
+def _clean_shirt_features(c, region, h0, tol):
+    """Remove pitch green and skin, compute robust Lab stats + tightly cropped shirt patch."""
+    region[green_mask(c, h0, tol) > 0] = 0
+    skin = cv2.inRange(cv2.cvtColor(c, cv2.COLOR_BGR2YCrCb),
+                       (0, 133, 77), (255, 173, 127))
+    r_noskin = region.copy()
+    r_noskin[skin > 0] = 0
+    if int((r_noskin > 0).sum()) >= 45:
+        region = r_noskin
+
+    npx = int((region > 0).sum())
+    if npx < 45:
+        return None
+
+    lab_pixels = cv2.cvtColor(c, cv2.COLOR_BGR2LAB)[region > 0].astype(np.float32)
+    # Use 25th, 50th, 75th percentiles in Lab to capture striped/two-tone kits accurately
+    q25, q50, q75 = np.percentile(lab_pixels, [25, 50, 75], axis=0)
+    lab_feat = np.concatenate([q50, (q75 - q25) * 0.5])
+
+    # Tightly crop to segmented shirt pixels on a neutral grey canvas
+    img = np.full_like(c, 128)
+    img[region > 0] = c[region > 0]
+    ys, xs = np.where(region > 0)
+    patch = img[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    if patch.size == 0:
+        return None
+    return patch, lab_feat, npx
+
+
+def jersey_from_crop(c, person_mask, h0, tol, shirt_mask=None):
+    """Combine instance silhouette + human-parsing cloth mask for pure shirt pixels."""
+    if shirt_mask is not None:
+        region = shirt_mask.copy()
+        if person_mask is not None:
+            inter = cv2.bitwise_and(region, person_mask)
+            if int((inter > 0).sum()) >= 45:
+                region = inter
+        res = _clean_shirt_features(c, region, h0, tol)
+        if res is not None:
+            return res
+
+    # Fallback heuristic restricted by person silhouette
     h, w = c.shape[:2]
-    y0, y1, x0, x1 = int(.15 * h), int(.55 * h), int(.1 * w), int(.9 * w)
+    y0, y1, x0, x1 = int(.15 * h), int(.55 * h), int(.12 * w), int(.88 * w)
     region = np.zeros((h, w), np.uint8)
     region[y0:y1, x0:x1] = 255
     if person_mask is not None:
         region = cv2.bitwise_and(region, person_mask)
-    region[green_mask(c, h0, tol) > 0] = 0
-    skin = cv2.inRange(cv2.cvtColor(c, cv2.COLOR_BGR2YCrCb),
-                       (0, 133, 77), (255, 173, 127))
-    r2 = region.copy()
-    r2[skin > 0] = 0
-    if int((r2 > 0).sum()) >= 40:
-        region = r2
-    if int((region > 0).sum()) < 40:
-        return None
-    lab = np.median(cv2.cvtColor(c, cv2.COLOR_BGR2LAB)[region > 0], axis=0)
-    img = np.full_like(c, 128)             # neutral grey background
-    img[region > 0] = c[region > 0]
-    return img[y0:y1, x0:x1], lab
+    return _clean_shirt_features(c, region, h0, tol)
 
 
 def jersey_samples(frame, boxes, seg_model, seg_imgsz, h0, tol):
@@ -238,15 +298,34 @@ def jersey_samples(frame, boxes, seg_model, seg_imgsz, h0, tol):
         if c is not None:
             crops.append(c)
             idxs.append(i)
+    if not crops:
+        return [None] * len(boxes)
+
+    # Stage 1: isolate each player's silhouette so overlapping players don't bleed into cloth parsing
     masks = person_masks(seg_model, crops, seg_imgsz)
+
+    # Stage 2: run human cloth parser on silhouette-masked crops
+    if PARSER is not None:
+        masked_crops = []
+        for c, m in zip(crops, masks):
+            if m is not None:
+                mc = np.full_like(c, 128)
+                mc[m > 0] = c[m > 0]
+                masked_crops.append(mc)
+            else:
+                masked_crops.append(c)
+        shirts = PARSER.shirt_masks(masked_crops)
+    else:
+        shirts = [None] * len(crops)
+
     out = [None] * len(boxes)
-    for i, c, m in zip(idxs, crops, masks):
-        out[i] = jersey_from_crop(c, m, h0, tol)
+    for i, c, m, sm in zip(idxs, crops, masks, shirts):
+        out[i] = jersey_from_crop(c, m, h0, tol, sm)
     return out
 
 
 class TeamSpace:
-    """SigLIP(segmented shirt) + shirt colour -> 2 teams, with outlier threshold."""
+    """SigLIP(segmented shirt) + Lab colour distribution -> 2 teams + goalkeeper outlier detector."""
 
     def __init__(self, siglip, color_w, gk_outlier):
         self.siglip, self.w, self.gk_out = siglip, color_w, gk_outlier
@@ -258,26 +337,30 @@ class TeamSpace:
 
     def fit(self, imgs, labs):
         embs = self.siglip.embed(imgs)
-        labs = np.array(labs)
-        self.pca = PCA(n_components=3).fit(embs)
+        labs = np.array(labs, dtype=np.float32)
+        n_comp = min(5, embs.shape[0] - 1, embs.shape[1])
+        self.pca = PCA(n_components=n_comp, random_state=0).fit(embs)
         z = self.pca.transform(embs)
         self.zs = z.std(0) + 1e-6
         self.lm, self.ls = labs.mean(0), labs.std(0) + 1e-6
         X = self._feat(embs, labs)
-        km = KMeans(n_clusters=2, n_init=10, random_state=0).fit(X)
+
+        km = KMeans(n_clusters=2, n_init=20, random_state=0).fit(X)
         d = km.transform(X).min(axis=1)
-        keep = d <= np.percentile(d, 90)       # drop odd kits (keepers) and refit
-        self.km = KMeans(n_clusters=2, n_init=10, random_state=0).fit(X[keep])
+        # Drop odd kits (goalkeepers / occluded crops) before finalizing cluster centroids
+        keep = d <= np.percentile(d, 88)
+        self.km = KMeans(n_clusters=2, init=km.cluster_centers_, n_init=1).fit(X[keep])
         d2 = self.km.transform(X[keep]).min(axis=1)
         self.thr = float(np.percentile(d2, 95)) * self.gk_out
         print("Team sizes in warm-up:", np.bincount(self.km.labels_).tolist(),
               f"| keeper-outlier distance > {self.thr:.2f}")
 
     def classify(self, imgs, labs):
-        """-> (team label 0/1 per sample, distance to nearest team centre)."""
-        X = self._feat(self.siglip.embed(imgs), np.array(labs))
+        X = self._feat(self.siglip.embed(imgs), np.array(labs, dtype=np.float32))
         D = self.km.transform(X)
-        return D.argmin(axis=1), D.min(axis=1)
+        s = np.sort(D, axis=1)
+        margin = (s[:, 1] - s[:, 0]) / (s[:, 1] + s[:, 0] + 1e-6)
+        return D.argmin(axis=1), D.min(axis=1), margin
 
 
 def fit_team_space(cap, model, ids, seg, siglip, h0, tol, args):
@@ -294,14 +377,14 @@ def fit_team_space(cap, model, ids, seg, siglip, h0, tol, args):
             boxes = [b for b, cf, k in people
                      if k == "player" and on_pitch(frame, poly, b, h0, tol)]
             for s in jersey_samples(frame, boxes, seg, args.seg_imgsz, h0, tol):
-                if s is not None:
+                if s is not None and s[2] >= 75:  # require clean, unoccluded shirts for warm-up
                     imgs.append(s[0])
                     labs.append(s[1])
         i += 1
     if len(imgs) < 20:
         sys.exit("Too few players found to learn the two teams "
                  "(try --det-conf 0.2 or --warmup 800).")
-    print(f"Learning teams from {len(imgs)} segmented shirts ...")
+    print(f"Learning teams from {len(imgs)} two-stage segmented shirts ...")
     ts = TeamSpace(siglip, args.color_weight, args.gk_outlier)
     ts.fit(imgs, labs)
     return ts
@@ -330,71 +413,151 @@ def make_tracker(name, reid, half):
              f"Try:  pip install \"boxmot==17.0.0\"")
 
 
-# ----------------------------------------------------------------- group views
-FONT = cv2.FONT_HERSHEY_SIMPLEX
-GROUP_COL = {"team1": COL[1], "team2": COL[2], "referee": COL["referee"]}
+# ----------------------------------------------------------------- perspective distance & team graph
+def estimate_px_per_meter(items, frame_w, frame_h):
+    """Estimate perspective-aware horizontal pixels-per-meter along image Y
+    using detected player heights (avg footballer height ~1.78m)."""
+    samples = []
+    for p in items:
+        if p["kind"] in ("player", "goalkeeper", "referee"):
+            x1, y1, x2, y2 = p["box"]
+            bh = float(y2 - y1)
+            bw = float(x2 - x1)
+            # Filter out crouching/occluded boxes via plausible aspect ratio
+            if 28 <= bh <= frame_h * 0.45 and 1.4 <= (bh / max(bw, 1.0)) <= 4.5:
+                samples.append((float(y2), bh / 1.78))
+
+    if len(samples) >= 4:
+        ys = np.array([s[0] for s in samples], dtype=np.float32)
+        ppm = np.array([s[1] for s in samples], dtype=np.float32)
+        if ys.max() - ys.min() > 40:
+            # Linear perspective fit: ppm(y) = m * y + c
+            m, c = np.polyfit(ys, ppm, 1)
+            m = float(np.clip(m, 0.0, 0.25))
+            c = float(max(c, 4.0))
+            return lambda y: max(m * y + c, 6.0)
+        med = float(np.median(ppm))
+        return lambda y: max(med, 6.0)
+
+    # Fallback from standard 105m pitch width across frame
+    base = max(frame_w / 105.0, 8.0)
+    return lambda y: base * (0.65 + 0.7 * (y / max(frame_h, 1)))
 
 
-def group_of(p):
-    """team1 / team2 (players + their goalkeeper) / referee / None (not yet known)."""
-    if p["kind"] == "referee":
-        return "referee"
-    if p["team"] in (1, 2):
-        return f"team{p['team']}"
-    return None
+def approx_pitch_distance_m(pt1, pt2, ppm_fn, depth_foreshorten=2.2):
+    """Approximate ground-plane distance in meters between two foot coordinates."""
+    mid_y = 0.5 * (pt1[1] + pt2[1])
+    ppm_x = ppm_fn(mid_y)
+    ppm_y = ppm_x / depth_foreshorten  # broadcast camera tilt foreshortens vertical y
+    dx_m = (pt2[0] - pt1[0]) / ppm_x
+    dy_m = (pt2[1] - pt1[1]) / ppm_y
+    return float(np.hypot(dx_m, dy_m))
 
 
-def draw_player(img, p):
+def _delaunay_edges(pts):
+    """Return index pairs (i, j) for non-overlapping neighbor gaps using OpenCV Subdiv2D."""
+    n = len(pts)
+    if n < 2:
+        return []
+    if n == 2:
+        return [(0, 1)]
+
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    pad = 50.0
+    rect = (
+        int(min(xs) - pad),
+        int(min(ys) - pad),
+        int(max(xs) - min(xs) + 2 * pad) + 10,
+        int(max(ys) - min(ys) + 2 * pad) + 10,
+    )
+    subdiv = cv2.Subdiv2D(rect)
+    for x, y in pts:
+        subdiv.insert((float(x), float(y)))
+
+    try:
+        tri_list = subdiv.getTriangleList()
+    except cv2.error:
+        tri_list = []
+
+    pts_arr = np.array(pts, dtype=np.float32)
+    edges = set()
+    for t in tri_list:
+        verts = [(t[0], t[1]), (t[2], t[3]), (t[4], t[5])]
+        idxs = []
+        for vx, vy in verts:
+            d = np.hypot(pts_arr[:, 0] - vx, pts_arr[:, 1] - vy)
+            mi = int(np.argmin(d))
+            if d[mi] < 2.0:
+                idxs.append(mi)
+        if len(idxs) == 3 and len(set(idxs)) == 3:
+            for a, b in ((idxs[0], idxs[1]), (idxs[1], idxs[2]), (idxs[0], idxs[2])):
+                edges.add((min(a, b), max(a, b)))
+
+    # Fallback if players are nearly collinear and Subdiv2D returns no triangles
+    if not edges:
+        order = np.argsort(pts_arr[:, 0])
+        edges = {(int(min(a, b)), int(max(a, b))) for a, b in zip(order, order[1:])}
+    return sorted(edges)
+
+
+def draw_team_graph(img, members, team_id, ppm_fn, max_edge_m=42.0):
+    """Draw a team graph: players as nodes, neighbor gaps as edges, distance (m) as weight."""
+    if len(members) < 2:
+        return
+
+    node_col = COL[team_id]
+    edge_col = EDGE_COL[team_id]
+    pts = [((p["box"][0] + p["box"][2]) * 0.5, float(p["box"][3])) for p in members]
+    edges = _delaunay_edges(pts)
+
+    # 1) Draw edges + distance weight badges
+    for i, j in edges:
+        p1, p2 = pts[i], pts[j]
+        dist_m = approx_pitch_distance_m(p1, p2, ppm_fn)
+        if dist_m > max_edge_m:
+            continue
+        pt1_i = (int(round(p1[0])), int(round(p1[1])))
+        pt2_i = (int(round(p2[0])), int(round(p2[1])))
+        cv2.line(img, pt1_i, pt2_i, edge_col, 2, lineType=cv2.LINE_AA)
+
+        # Edge weight label at midpoint
+        mx = int(round(0.5 * (p1[0] + p2[0])))
+        my = int(round(0.5 * (p1[1] + p2[1])))
+        w_txt = f"{dist_m:.1f}m"
+        (tw, th), _ = cv2.getTextSize(w_txt, FONT, 0.42, 1)
+        cv2.rectangle(img, (mx - tw // 2 - 3, my - th - 2),
+                      (mx + tw // 2 + 3, my + 3), (20, 20, 20), -1)
+        cv2.putText(img, w_txt, (mx - tw // 2, my),
+                    FONT, 0.42, edge_col, 1, lineType=cv2.LINE_AA)
+
+    # 2) Draw graph nodes on top of edges
+    for (fx, fy) in pts:
+        center = (int(round(fx)), int(round(fy)))
+        cv2.circle(img, center, 7, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+        cv2.circle(img, center, 5, node_col, -1, lineType=cv2.LINE_AA)
+
+
+# ----------------------------------------------------------------- player / ball drawing
+def draw_annotation(img, p):
     x1, y1, x2, y2 = [int(v) for v in p["box"]]
     fx, fy = int((x1 + x2) / 2), y2
     if p["kind"] == "referee":
-        color, tag = COL["referee"], "REF"
+        color = COL["assistant"] if p.get("ar") else COL["referee"]
+        tag = "AR" if p.get("ar") else "REF"
     else:
         color = COL.get(p["team"], COL["unknown"])
         tag = f"T{p['team']}" if p["team"] else "?"
         if p["kind"] == "goalkeeper":
             tag += "-GK"
-    cv2.rectangle(img, (x1, y1), (x2, y2), color,
-                  3 if p["kind"] == "goalkeeper" else 2)
+
+    thickness = 3 if p["kind"] == "goalkeeper" else 2
+    cv2.rectangle(img, (x1, y1), (x2, y2), color, thickness)
     cv2.circle(img, (fx, fy), 4, color, -1)
     cv2.putText(img, f"{tag} #{p['tid']} ({fx},{fy})", (x1, max(15, y1 - 6)),
-                FONT, 0.5, color, 2)
+                FONT, 0.5, color, 2, lineType=cv2.LINE_AA)
 
 
-# ----------------------------------------------------------------- pick a player
-def pick_player(frame, items):
-    """Show the frame, let the user click a player box. Esc = skip."""
-    win = "Click the player to follow (Esc = skip)"
-    click = [None]
-
-    def cb(ev, x, y, flags, param):
-        if ev == cv2.EVENT_LBUTTONDOWN:
-            click[0] = (x, y)
-
-    disp = frame.copy()
-    cv2.putText(disp, "Click the player to follow | Esc = skip", (15, 140),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 3)
-    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-    cv2.setMouseCallback(win, cb)
-    while True:
-        cv2.imshow(win, disp)
-        k = cv2.waitKey(30) & 0xFF
-        if k == 27:
-            cv2.destroyWindow(win)
-            return None
-        if click[0] is not None:
-            x, y = click[0]
-            click[0] = None
-            hit = [p for p in items if p["box"][0] <= x <= p["box"][2]
-                   and p["box"][1] <= y <= p["box"][3]]
-            if hit:   # smallest box under the click = the nearest/front player
-                p = min(hit, key=lambda p: (p["box"][2] - p["box"][0]) *
-                        (p["box"][3] - p["box"][1]))
-                cv2.destroyWindow(win)
-                return p
-
-
-# ----------------------------------------------------------------- ball (marker only)
 def best_ball(extra, poly, margin, max_size):
     good = [c for c in extra
             if max(c[3], c[4]) <= max_size and point_in_field(poly, c[0], c[1], margin)]
@@ -405,66 +568,53 @@ def best_ball(extra, poly, margin, max_size):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", required=True)
+    ap.add_argument("--out", default="output_annotated.mp4")
     ap.add_argument("--football-model", default="hf:Adit-jain/soccana")
     ap.add_argument("--seg-model", default="yolov8s-seg.pt",
-                    help="person segmentation model for jersey cut-out")
-    ap.add_argument("--no-seg", action="store_true",
-                    help="skip segmentation (faster, less accurate shirts)")
+                    help="person instance segmentation model to isolate overlapping players")
+    ap.add_argument("--no-seg", action="store_true")
     ap.add_argument("--seg-imgsz", type=int, default=256)
+    ap.add_argument("--siglip-model", default="google/siglip-base-patch16-224")
     ap.add_argument("--det-conf", type=float, default=0.3)
     ap.add_argument("--imgsz", type=int, default=1280)
     # tracker + ReID
     ap.add_argument("--tracker", default="botsort")
     ap.add_argument("--reid", default="osnet_x0_25_msmt17.pt")
     ap.add_argument("--half", action="store_true")
-    # field
+    # field (internal filtering only; never drawn)
     ap.add_argument("--hue", type=int, default=None)
     ap.add_argument("--hue-tol", type=int, default=18)
     ap.add_argument("--min-green", type=float, default=0.25)
     # teams
     ap.add_argument("--warmup", type=int, default=400)
     ap.add_argument("--warmup-stride", type=int, default=8)
-    ap.add_argument("--warmup-crops", type=int, default=400)
-    ap.add_argument("--team-samples", type=int, default=8)
-    ap.add_argument("--team-every", type=int, default=4)
-    ap.add_argument("--color-weight", type=float, default=1.0,
-                    help="weight of shirt colour vs SigLIP embedding")
-    ap.add_argument("--gk-outlier", type=float, default=1.8,
-                    help="odd-kit distance factor to flag a goalkeeper (lower = more keepers)")
-    ap.add_argument("--gk-min-samples", type=int, default=4)
+    ap.add_argument("--warmup-crops", type=int, default=450)
+    ap.add_argument("--team-samples", type=int, default=30)
+    ap.add_argument("--team-every", type=int, default=3)
+    ap.add_argument("--color-weight", type=float, default=1.15)
+    ap.add_argument("--gk-outlier", type=float, default=1.9)
+    ap.add_argument("--gk-min-samples", type=int, default=5)
     ap.add_argument("--max-gk", type=int, default=2)
     ap.add_argument("--ref-timeout", type=int, default=45)
+    # graph
+    ap.add_argument("--max-edge-m", type=float, default=42.0,
+                    help="prune formation edges longer than this distance (meters)")
     # ball
     ap.add_argument("--no-ball", action="store_true")
     ap.add_argument("--ball-conf", type=float, default=0.2)
     ap.add_argument("--ball-max-size", type=int, default=60)
     ap.add_argument("--ball-margin", type=int, default=60)
-    # whole-team / referee views
-    ap.add_argument("--split", action="store_true",
-                    help="also write team1.mp4/.csv, team2.mp4/.csv, referee.mp4/.csv")
-    ap.add_argument("--focus", default="all",
-                    choices=["all", "team1", "team2", "referee"],
-                    help="what the live window shows first (keys: 1 / 2 / r / a)")
-    # follow ONE selected player
-    ap.add_argument("--select", action="store_true",
-                    help="pause at --select-frame and click a player to follow")
-    ap.add_argument("--select-frame", type=int, default=30)
-    ap.add_argument("--target-id", type=int, default=None,
-                    help="follow this track ID directly (IDs are drawn on the video)")
-    ap.add_argument("--hide-others", action="store_true",
-                    help="draw only the selected player")
-    ap.add_argument("--trail-len", type=int, default=80)
-    ap.add_argument("--relink-frames", type=int, default=90,
-                    help="how long to search for the player after the ID is lost")
-    ap.add_argument("--relink-dist", type=int, default=150)
-    ap.add_argument("--target-csv", default="target.csv")
-    ap.add_argument("--draw-field", action="store_true")
+    # human parser
+    ap.add_argument("--no-parser", action="store_true")
+    ap.add_argument("--parse-h", type=int, default=384)
+    # referees
+    ap.add_argument("--ref-conf", type=float, default=0.2)
+    ap.add_argument("--n-assist", type=int, default=2)
+    ap.add_argument("--assistant-band", type=int, default=200)
     ap.add_argument("--show", action="store_true")
-    ap.add_argument("--out", default="output_annotated.mp4")
-    ap.add_argument("--csv", default="tracks.csv")
     args = ap.parse_args()
 
-    global MIN_GREEN
+    global MIN_GREEN, PARSER
     MIN_GREEN = args.min_green
 
     cap = cv2.VideoCapture(args.video)
@@ -486,61 +636,28 @@ def main():
     print("Model classes:", dict(model.names), "-> mapped:", ids)
     if "player" not in ids:
         sys.exit("The model has no 'player' class. Use a football-trained model.")
-    if "referee" not in ids:
-        print("WARNING: model has no referee class -> referee cannot be detected.")
-    if "goalkeeper" not in ids:
-        print("Model has no goalkeeper class -> keepers found by odd kit colour.")
     if "ball" not in ids and not args.no_ball:
-        print("Model has no ball class -> ball marker disabled.")
         args.no_ball = True
 
+    # Load BOTH YOLO-seg (instance isolation) and SegFormer-B2 (cloth parsing) for 2-stage segmentation
     seg = None if args.no_seg else YOLO(args.seg_model)
-    siglip = SigLIP()
+    PARSER = None if args.no_parser else HumanParser(args.parse_h)
+    siglip = SigLIP(args.siglip_model)
     ts = fit_team_space(cap, model, ids, seg, siglip, h0, tol, args)
     tracker = make_tracker(args.tracker, args.reid, args.half)
     print(f"Tracker: {type(tracker).__name__}  ReID: {args.reid}")
 
     writer = cv2.VideoWriter(args.out, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
-    focus = args.focus
-    gwriters, gcsv = {}, {}
-    if args.split:
-        for g in ("team1", "team2", "referee"):
-            gwriters[g] = cv2.VideoWriter(f"{g}.mp4", cv2.VideoWriter_fourcc(*"mp4v"),
-                                          fps, (W, H))
-            gf = open(f"{g}.csv", "w", newline="")
-            gw = csv.writer(gf)
-            gw.writerow(["frame", "time_s", "track_id", "kind", "team",
-                         "x1", "y1", "x2", "y2", "foot_x", "foot_y"])
-            gcsv[g] = (gf, gw)
-    fcsv = open(args.csv, "w", newline="")
-    cw = csv.writer(fcsv)
-    cw.writerow(["frame", "time_s", "track_id", "kind", "team", "conf",
-                 "x1", "y1", "x2", "y2", "foot_x", "foot_y"])
 
-    kind_votes = defaultdict(Counter)   # tid -> detector class votes
-    team_votes = defaultdict(Counter)   # tid -> 0/1 (shirt classifier)
-    dists = defaultdict(lambda: deque(maxlen=15))   # tid -> distance to team centres
+    kind_votes = defaultdict(Counter)
+    team_weights = defaultdict(lambda: {0: 0.0, 1: 0.0})
+    team_sample_count = defaultdict(int)
+    dists = defaultdict(lambda: deque(maxlen=20))
     last_sample = {}
-    gk_votes = defaultdict(Counter)     # tid -> team 1/2
-    ref_id, ref_last = None, -999
+    gk_votes = defaultdict(Counter)
+    main_id, main_last = None, -999
+    assist_seen = {}
     poly = None
-
-    # selected-player state
-    target_ids = {args.target_id} if args.target_id is not None else set()
-    target_kind = target_team = target_last = None
-    target_set, select_done = False, False
-    tpts = deque(maxlen=args.trail_len)
-    dist_px = 0.0
-    first_seen = {}
-    tcw = tfile = None
-    if args.select or args.target_id is not None:
-        tfile = open(args.target_csv, "w", newline="")
-        tcw = csv.writer(tfile)
-        tcw.writerow(["frame", "time_s", "track_id", "kind", "team",
-                      "foot_x", "foot_y", "path_px_total"])
-
-    def foot(p):
-        return np.array([(p["box"][0] + p["box"][2]) / 2, p["box"][3]])
 
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     idx = 0
@@ -549,62 +666,111 @@ def main():
         if not ok:
             break
 
-        raw = frame.copy()          # clean copy for the per-group views
+        # 1) Compute pitch polygon internally ONLY (do NOT draw ground border on video)
         new_poly = field_polygon(frame, h0, tol)
         if new_poly is not None:
             poly = new_poly
-        if poly is not None and args.draw_field:
-            cv2.polylines(frame, [poly], True, COL["field"], 2)
 
-        # 1) detect  2) gallery filter  3) ReID tracker
-        people, ball_dets = detect_all(model, ids, frame, min(args.det_conf, 0.25),
-                                       args.imgsz)
+        # 2) Detect + filter gallery + ReID track
+        people, ball_dets = detect_all(
+            model, ids, frame, min(args.det_conf, args.ref_conf, 0.25), args.imgsz)
         dets = []
         for b, cf, k in people:
-            if cf >= args.det_conf and on_pitch(frame, poly, b, h0, tol):
+            if k == "referee":
+                if cf >= args.ref_conf and point_in_field(
+                        poly, (b[0] + b[2]) / 2, b[3], args.assistant_band):
+                    dets.append([*b, cf, CODE[k]])
+            elif cf >= args.det_conf and on_pitch(frame, poly, b, h0, tol):
                 dets.append([*b, cf, CODE[k]])
         dets = (np.array(dets, dtype=np.float32) if dets
                 else np.empty((0, 6), dtype=np.float32))
-        tracks = tracker.update(dets, frame)   # x1 y1 x2 y2 id conf cls ind
+        tracks = tracker.update(dets, frame)
 
         items = []
         for t in (tracks if tracks is not None else []):
             tid, code = int(t[4]), int(round(t[6]))
             kind_votes[tid][KIND.get(code, "player")] += 1
-            items.append({"tid": tid, "box": t[:4], "conf": float(t[5]),
-                          "kind": kind_votes[tid].most_common(1)[0][0],
-                          "from_ref": False})
+            items.append({
+                "tid": tid,
+                "box": t[:4],
+                "conf": float(t[5]),
+                "kind": kind_votes[tid].most_common(1)[0][0],
+                "from_ref": False,
+            })
 
-        # ---- exactly ONE referee (sticky: doesn't swap while visible) ----
+        # 3) Referees: 1 sticky main REF on pitch + up to 2 ARs outside
         cands = [p for p in items if p["kind"] == "referee"]
-        cur = None
-        if ref_id is not None and any(p["tid"] == ref_id for p in cands):
-            cur, ref_last = ref_id, idx
-        elif (ref_id is None or idx - ref_last > args.ref_timeout) and cands:
-            best = max(cands, key=lambda p: kind_votes[p["tid"]]["referee"])
-            ref_id, ref_last, cur = best["tid"], idx, best["tid"]
         for p in cands:
-            if p["tid"] != cur:               # extra "referee-like" person -> a player
-                p["kind"], p["from_ref"] = "player", True
+            p["onp"] = on_pitch(frame, poly, p["box"], h0, tol)
+        votes_r = lambda p: kind_votes[p["tid"]]["referee"]
 
-        # ---- shirt samples (segmented) for tracks that still need them ----
-        need = [p for p in items if p["kind"] in ("player", "goalkeeper")
-                and sum(team_votes[p["tid"]].values()) < args.team_samples
-                and idx - last_sample.get(p["tid"], -999) >= args.team_every]
+        main = next((p for p in cands if p["tid"] == main_id), None)
+        if main is not None:
+            main_last = idx
+        elif main_id is None or idx - main_last > args.ref_timeout:
+            on_ground = [p for p in cands if p["onp"] and p["tid"] not in assist_seen]
+            if on_ground:
+                main = max(on_ground, key=votes_r)
+                main_id, main_last = main["tid"], idx
+
+        for t in [t for t, last in assist_seen.items() if idx - last > args.ref_timeout]:
+            del assist_seen[t]
+        rest = [p for p in cands if p is not main]
+        for p in rest:
+            if p["tid"] in assist_seen:
+                assist_seen[p["tid"]] = idx
+        outside_new = sorted([p for p in rest if p["tid"] not in assist_seen
+                              and not p["onp"]], key=lambda p: -votes_r(p))
+        for p in outside_new:
+            if len(assist_seen) < args.n_assist:
+                assist_seen[p["tid"]] = idx
+
+        for p in cands:
+            if p is main:
+                p["ar"] = False
+            elif p["tid"] in assist_seen:
+                p["ar"] = True
+            elif p["onp"]:
+                p["kind"], p["from_ref"] = "player", True
+            else:
+                p["kind"] = "drop"
+        items = [p for p in items if p["kind"] != "drop"]
+
+        # 4) Two-stage segmented jersey classification with margin-weighted voting
+        need = []
+        for p in items:
+            if p["kind"] not in ("player", "goalkeeper"):
+                continue
+            tid = p["tid"]
+            w0, w1 = team_weights[tid][0], team_weights[tid][1]
+            tot_w = w0 + w1
+            confidence_ratio = abs(w0 - w1) / (tot_w + 1e-6)
+            # Keep sampling if below quota OR if the track's team vote is still close
+            if (team_sample_count[tid] < args.team_samples or confidence_ratio < 0.45) \
+               and (idx - last_sample.get(tid, -999) >= args.team_every):
+                need.append(p)
+
         if need:
             samples = jersey_samples(frame, [p["box"] for p in need], seg,
                                      args.seg_imgsz, h0, tol)
             ok_idx = [i for i, s in enumerate(samples) if s is not None]
             if ok_idx:
-                lab, dist = ts.classify([samples[i][0] for i in ok_idx],
-                                        [samples[i][1] for i in ok_idx])
-                for i, l, d in zip(ok_idx, lab, dist):
+                lab, dist, margin = ts.classify(
+                    [samples[i][0] for i in ok_idx],
+                    [samples[i][1] for i in ok_idx],
+                )
+                for i, l, d, m in zip(ok_idx, lab, dist, margin):
                     tid = need[i]["tid"]
-                    team_votes[tid][int(l)] += 1
-                    dists[tid].append(float(d))
+                    npx = samples[i][2]
                     last_sample[tid] = idx
+                    dists[tid].append(float(d))
+                    # Ignore highly ambiguous/occluded shirt reads unless track has no votes yet
+                    if m >= 0.08 or team_sample_count[tid] == 0:
+                        weight = float(m + 0.05) * min(npx / 120.0, 2.0)
+                        team_weights[tid][int(l)] += weight
+                        team_sample_count[tid] += 1
 
-        # ---- goalkeepers: detector class OR odd kit colour ----
+        # 5) Goalkeepers (class OR odd kit outlier) + defending team assignment
         odd = []
         for p in items:
             if (p["kind"] == "player" and not p["from_ref"]
@@ -617,10 +783,12 @@ def main():
             p["kind"] = "goalkeeper"
 
         for p in items:
-            tv = team_votes[p["tid"]]
-            p["team"] = (tv.most_common(1)[0][0] + 1) if tv else None
+            tw = team_weights[p["tid"]]
+            if tw[0] > 0 or tw[1] > 0:
+                p["team"] = 1 if tw[0] >= tw[1] else 2
+            else:
+                p["team"] = None
 
-        # keeper team = team defending that goal = team whose players are nearest
         cent = {}
         for team in (1, 2):
             pts = [((p["box"][0] + p["box"][2]) / 2, p["box"][3]) for p in items
@@ -639,99 +807,27 @@ def main():
                 p["team"] = gk_votes[p["tid"]].most_common(1)[0][0]
             elif p["team"] is None:
                 others = [q for q in items if q["kind"] == "player" and q["team"]]
-                if others:    # nearest teamed player's team as last resort
+                if others:
                     q = min(others, key=lambda q: np.linalg.norm(
                         g - np.array([(q["box"][0] + q["box"][2]) / 2, q["box"][3]])))
                     p["team"] = q["team"]
 
-        # ---- selected player: follow it; re-link if the tracker gives a new ID ----
-        for p in items:
-            first_seen.setdefault(p["tid"], idx)
-        tgt = None
-        if target_ids:
-            tgt = next((p for p in items if p["tid"] in target_ids), None)
-            if (tgt is None and target_set and target_last is not None
-                    and idx - target_last[2] <= args.relink_frames):
-                gap = idx - target_last[2]
-                maxd = min(args.relink_dist + 40 * gap, 700)
-                last_xy = np.array(target_last[:2])
-                near = [p for p in items
-                        if first_seen[p["tid"]] > target_last[2]   # brand-new ID
-                        and p["kind"] == target_kind and p["team"] == target_team
-                        and np.linalg.norm(foot(p) - last_xy) <= maxd]
-                if near:
-                    tgt = min(near, key=lambda p: np.linalg.norm(foot(p) - last_xy))
-                    target_ids.add(tgt["tid"])
-                    print(f"[frame {idx}] target re-linked to track #{tgt['tid']}")
-            if tgt is not None:
-                if not target_set:
-                    target_kind, target_team, target_set = tgt["kind"], tgt["team"], True
-                f_t = foot(tgt)
-                if tpts:
-                    dist_px += float(np.hypot(f_t[0] - tpts[-1][0], f_t[1] - tpts[-1][1]))
-                tpts.append((float(f_t[0]), float(f_t[1])))
-                target_last = (float(f_t[0]), float(f_t[1]), idx)
-                if tcw:
-                    tcw.writerow([idx, round(idx / fps, 3), tgt["tid"], tgt["kind"],
-                                  tgt["team"] or "", int(f_t[0]), int(f_t[1]),
-                                  round(dist_px, 1)])
+        # 6) Draw Team Formation Graphs (Nodes = players, Edges = neighbor gaps, Weights = approx distance)
+        ppm_fn = estimate_px_per_meter(items, W, H)
+        for team_id in (1, 2):
+            team_members = [p for p in items if p["kind"] in ("player", "goalkeeper") and p["team"] == team_id]
+            draw_team_graph(frame, team_members, team_id, ppm_fn, max_edge_m=args.max_edge_m)
 
-        # ---- draw + log ----
+        # 7) Draw all player, goalkeeper, referee, and assistant bounding-box notations
         counts = Counter()
         for p in items:
-            x1, y1, x2, y2 = [int(v) for v in p["box"]]
-            fx, fy = int((x1 + x2) / 2), y2
+            draw_annotation(frame, p)
             if p["kind"] == "referee":
-                color, tag = COL["referee"], "REF"
-                counts["ref"] += 1
+                counts["ar" if p.get("ar") else "ref"] += 1
             else:
-                color = COL.get(p["team"], COL["unknown"])
-                tag = f"T{p['team']}" if p["team"] else "?"
-                if p["kind"] == "goalkeeper":
-                    tag += "-GK"
                 counts[p["team"]] += 1
-            is_t = tgt is not None and p["tid"] == tgt["tid"]
-            if is_t:                                   # the selected player
-                cv2.rectangle(frame, (x1 - 3, y1 - 3), (x2 + 3, y2 + 3),
-                              (0, 255, 0), 4)
-                cv2.circle(frame, (fx, fy), 7, (0, 255, 0), -1)
-                cv2.putText(frame, f"TARGET {tag} #{p['tid']} ({fx},{fy})",
-                            (x1, max(15, y1 - 10)), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.6, (0, 255, 0), 2)
-            elif not (target_ids and args.hide_others):
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color,
-                              3 if p["kind"] == "goalkeeper" else 2)
-                cv2.circle(frame, (fx, fy), 4, color, -1)
-                cv2.putText(frame, f"{tag} #{p['tid']} ({fx},{fy})",
-                            (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                            color, 2)
-            cw.writerow([idx, round(idx / fps, 3), p["tid"], p["kind"],
-                         p["team"] or "", round(p["conf"], 3), x1, y1, x2, y2,
-                         fx, fy])
 
-        # ---- ask which player to follow (once) ----
-        if args.select and not target_ids and not select_done and idx >= args.select_frame and items:
-            select_done = True
-            p = pick_player(frame, items)
-            if p is not None:
-                f_t = foot(p)
-                target_ids.add(p["tid"])
-                target_kind, target_team, target_set = p["kind"], p["team"], True
-                target_last = (float(f_t[0]), float(f_t[1]), idx)
-                tpts.append((float(f_t[0]), float(f_t[1])))
-                print(f"Following player: track #{p['tid']} "
-                      f"({p['kind']}, team {p['team']})")
-
-        # ---- selected player's path + status ----
-        if target_ids:
-            pts_t = [(int(x), int(y)) for x, y in tpts]
-            for a, b2 in zip(pts_t, pts_t[1:]):
-                cv2.line(frame, a, b2, (0, 255, 0), 2)
-            status = "TRACKING" if tgt is not None else "LOST - searching"
-            cv2.putText(frame, f"TARGET {status} | path {dist_px:.0f}px", (15, 112),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-
-        # ---- ball: simple marker only (no trajectory) ----
+        # 8) Draw ball marker
         if not args.no_ball:
             b = best_ball([c for c in ball_dets if c[2] >= args.ball_conf], poly,
                           args.ball_margin, args.ball_max_size)
@@ -739,69 +835,32 @@ def main():
                 bx, by = int(b[0]), int(b[1])
                 cv2.circle(frame, (bx, by), 12, COL["ball"], 2)
                 cv2.putText(frame, f"BALL ({bx},{by})", (bx + 14, by - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, COL["ball"], 2)
-                cw.writerow([idx, round(idx / fps, 3), -1, "ball", "",
-                             round(b[2], 3), int(bx - b[3] / 2), int(by - b[4] / 2),
-                             int(bx + b[3] / 2), int(by + b[4] / 2), bx, by])
+                            FONT, 0.5, COL["ball"], 2, lineType=cv2.LINE_AA)
 
+        # 9) Draw HUD counters
         y = 28
-        for label, key, color in (("T1", 1, COL[1]), ("T2", 2, COL[2]),
-                                  ("REF", "ref", COL["referee"])):
+        for label, key, color in (
+            ("T1", 1, COL[1]),
+            ("T2", 2, COL[2]),
+            ("REF", "ref", COL["referee"]),
+            ("AR", "ar", COL["assistant"]),
+        ):
             cv2.putText(frame, f"{label}: {counts[key]}", (15, y),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                        FONT, 0.7, color, 2, lineType=cv2.LINE_AA)
             y += 28
 
         writer.write(frame)
 
-        # ---- one team / the referee at a time ----
-        groups = defaultdict(list)
-        for p in items:
-            g = group_of(p)
-            if g:
-                groups[g].append(p)
-        for g, gw_ in gwriters.items():
-            img = raw.copy()
-            for p in groups[g]:
-                draw_player(img, p)
-            cv2.putText(img, f"{g.upper()}: {len(groups[g])}", (15, 30), FONT, 0.9,
-                        GROUP_COL[g], 2)
-            gw_.write(img)
-            for p in groups[g]:
-                bx1, by1, bx2, by2 = [int(v) for v in p["box"]]
-                gcsv[g][1].writerow([idx, round(idx / fps, 3), p["tid"], p["kind"],
-                                     p["team"] or "", bx1, by1, bx2, by2,
-                                     int((bx1 + bx2) / 2), by2])
-
-        view = frame
-        if focus != "all":
-            view = raw.copy()
-            for p in groups[focus]:
-                draw_player(view, p)
-            cv2.putText(view, f"{focus.upper()}: {len(groups[focus])}  "
-                        f"(keys: 1 team1, 2 team2, r referee, a all)", (15, 30),
-                        FONT, 0.8, GROUP_COL[focus], 2)
         if args.show:
-            cv2.imshow("tracking (q quit | 1 team1 | 2 team2 | r referee | a all)", view)
-            k = cv2.waitKey(1) & 0xFF
-            if k == ord("q"):
+            cv2.imshow("Football Tracker PRO (q to quit)", frame)
+            if (cv2.waitKey(1) & 0xFF) == ord("q"):
                 break
-            focus = {ord("1"): "team1", ord("2"): "team2", ord("r"): "referee",
-                     ord("a"): "all"}.get(k, focus)
         idx += 1
 
     cap.release()
     writer.release()
-    fcsv.close()
-    for g in gwriters:
-        gwriters[g].release()
-        gcsv[g][0].close()
-    if gwriters:
-        print("Wrote team1.mp4/.csv, team2.mp4/.csv, referee.mp4/.csv")
-    if tfile:
-        tfile.close()
-        print(f"Selected-player path saved to {args.target_csv}")
     cv2.destroyAllWindows()
-    print(f"Done. {idx} frames -> {args.out}, {args.csv}")
+    print(f"Done. {idx} frames saved to {args.out}")
 
 
 if __name__ == "__main__":
